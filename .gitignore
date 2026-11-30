@@ -9,3 +9,5 @@ dist/
 build/
 .benchmarks/
 benchmark_results.json
+data/raw/
+*.parquet
