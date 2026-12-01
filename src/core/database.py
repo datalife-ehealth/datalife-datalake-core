@@ -4,9 +4,8 @@ The application defaults to PostgreSQL (see ``Settings.database_url``) but the e
 and sessions are built lazily and are injectable, so tests can point the process at a
 temporary file-backed SQLite database without importing or contacting PostgreSQL.
 
-Scope note: this module exists to persist *document metadata* only. It makes no claim
-that raw clinical payloads, OTP grants, glass-break sessions, or Merkle audit blocks
-are durable, and ``create_all`` is a development bootstrap, not a migration strategy.
+Scope note: ``create_all`` remains a development bootstrap. Existing databases are
+upgraded through the explicit versioned migration entry point in ``core.migrations``.
 """
 
 from __future__ import annotations
@@ -70,7 +69,7 @@ def _session_factory() -> sessionmaker:
 
 
 def create_all() -> None:
-    """Create all tables for the existing SQLAlchemy metadata (dev bootstrap)."""
+    """Create missing tables for development and test bootstrap use."""
     Base.metadata.create_all(get_engine())
 
 

@@ -9,13 +9,12 @@ from fastapi.responses import JSONResponse
 
 from api.routes import access, audit, ingestion
 from core.database import create_all
+from core.migrations import migrate_schema
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    # Development bootstrap of the document-metadata schema. This is not a migration
-    # strategy; a migration tool (e.g. Alembic) can replace it later without changing
-    # the runtime wiring.
+    migrate_schema()
     create_all()
     yield
 

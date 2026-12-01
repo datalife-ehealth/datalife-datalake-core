@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 from fastapi.testclient import TestClient
 
+from core import database
 from api.routes.access import audit_log, reset_access_store
 from main import app
 from services.crypto import seal, verify_chain
@@ -55,7 +57,7 @@ def test_mutating_returned_data_does_not_affect_internal_state():
     assert mutated_copy == original_snapshot
 
     # 1. Change a nested record value
-    mutated_copy[0]["records"][0]["subject_key"] = "tampered-subj"
+    mutated_copy[0]["records"][0]["subject_ref"] = "tampered-subj"
     # 2. Replace merkle_root and block_hash on a returned block
     mutated_copy[1]["merkle_root"] = "0" * 64
     mutated_copy[1]["block_hash"] = "f" * 64
@@ -80,10 +82,58 @@ def test_tampering_with_returned_copy_is_detected():
 
     # Tamper with head (block 0)
     head_tampered = copy.deepcopy(chain)
-    head_tampered[0]["records"][0]["subject_key"] = "tampered-head-key"
+    head_tampered[0]["records"][0]["subject_ref"] = "tampered-head-key"
     assert verify_chain(head_tampered) is False
 
     # Tamper with tip (last block)
     tip_tampered = copy.deepcopy(chain)
-    tip_tampered[-1]["records"][0]["subject_key"] = "tampered-tip-key"
+    tip_tampered[-1]["records"][0]["subject_ref"] = "tampered-tip-key"
     assert verify_chain(tip_tampered) is False
+
+
+def test_audit_records_are_minimized_and_do_not_reflect_identifiers():
+    client = TestClient(app)
+    secret_subject = "syn-0123456789abcdef"
+    secret_reason = "canary free text not for audit"
+    response = client.post(
+        "/api/v1/access/glass-break",
+        json={
+            "subject_key": secret_subject,
+            "physician_id": "PHY-0001",
+            "reason": secret_reason,
+        },
+    )
+    assert response.status_code == 200
+    confirmed = client.post(
+        "/api/v1/access/glass-break/confirm", json={"token": response.json()["token"]}
+    )
+    assert confirmed.status_code == 200
+
+    serialized = json.dumps(audit_log(), sort_keys=True)
+    assert secret_subject not in serialized
+    assert secret_reason not in serialized
+    assert "PHY-0001" not in serialized
+    event = audit_log()[0]["records"][0]
+    assert set(event) == {
+        "subject_ref",
+        "purpose",
+        "event_time",
+        "query_time",
+        "access_mode",
+        "verdict",
+        "reason_code",
+        "disclosure_level",
+    }
+    confirmation = audit_log()[1]["records"][0]
+    assert set(confirmation) == set(event) | {"confirmed_at"}
+    assert confirmation["confirmed_at"] == confirmed.json()["confirmed_at"]
+
+
+def test_persisted_audit_chain_survives_database_reconfiguration(sqlite_url):
+    _populate_chain_via_api(2)
+    before = audit_log()
+
+    database.configure_engine(sqlite_url)
+
+    assert audit_log() == before
+    assert verify_chain(audit_log()) is True

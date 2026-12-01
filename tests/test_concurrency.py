@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-import api.routes.access as access_module
+import services.audit as audit_service
 from api.routes.access import audit_log, reset_access_store
 from main import app
 from services.crypto import verify_chain
@@ -82,24 +82,23 @@ def test_concurrent_otp_requests():
 
 
 def test_concurrent_interleaved_audit_appends(monkeypatch):
-    """Ensure that under forced thread interleaving, unlocked code fails and locked code passes.
+    """Ensure forced thread interleaving preserves ordered audit block appends.
 
-    Monkeypatches access_module.seal with a small sleep to hold threads inside the race window
-    between reading the previous block/height and appending the sealed block to the audit log.
-    Calls the real, unmodified _append() through the API without touching any internal locks.
+    Delay sealing while requests contend for the shared audit transaction. The regular
+    request path still owns lock acquisition, database reads, and block persistence.
     """
     reset_access_store()
     client = TestClient(app)
     num_workers = 10
     barrier = threading.Barrier(num_workers)
 
-    orig_seal = access_module.seal
+    orig_seal = audit_service.seal
 
     def delayed_seal(*args: Any, **kwargs: Any) -> dict[str, Any]:
         time.sleep(0.005)
         return orig_seal(*args, **kwargs)
 
-    monkeypatch.setattr(access_module, "seal", delayed_seal)
+    monkeypatch.setattr(audit_service, "seal", delayed_seal)
 
     def worker(worker_id: int) -> dict[str, Any]:
         barrier.wait()
