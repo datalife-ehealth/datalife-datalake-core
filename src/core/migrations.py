@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
@@ -12,6 +12,8 @@ from core.database import get_engine
 from models.schema import Base
 
 _migration_lock = threading.Lock()
+# A stable signed-64-bit key shared by every process migrating this database.
+_MIGRATION_ADVISORY_LOCK_KEY = 0x444154414C494645
 
 
 def _apply_v1(connection: Connection) -> None:
@@ -27,6 +29,19 @@ def _apply_v1(connection: Connection) -> None:
 _MIGRATIONS = {1: _apply_v1}
 
 
+def _acquire_database_migration_lock(connection: Connection) -> None:
+    """Serialize migration state reads and writes at the database level."""
+    dialect = connection.dialect.name
+    if dialect == "postgresql":
+        connection.exec_driver_sql(
+            f"SELECT pg_advisory_xact_lock({_MIGRATION_ADVISORY_LOCK_KEY})"
+        )
+    elif dialect == "sqlite":
+        # Engine.begin() opens SQLAlchemy's transaction scope lazily. Start the
+        # SQLite write transaction explicitly before touching the version table.
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def migrate_schema(engine: Engine | None = None) -> int:
     """Apply unapplied additive migrations and return the latest schema version.
 
@@ -35,6 +50,7 @@ def migrate_schema(engine: Engine | None = None) -> int:
     """
     target_engine = engine or get_engine()
     with _migration_lock, target_engine.begin() as connection:
+        _acquire_database_migration_lock(connection)
         connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS datalife_schema_versions "
             "(version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL)"
@@ -56,7 +72,7 @@ def migrate_schema(engine: Engine | None = None) -> int:
                 ),
                 {
                     "version": version,
-                    "applied_at": datetime.now(timezone.utc).isoformat(),
+                    "applied_at": datetime.now(UTC).isoformat(),
                 },
             )
             current_version = version

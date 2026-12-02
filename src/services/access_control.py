@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -43,20 +43,31 @@ class AccessGrant:
 class AccessController:
     """Process-local verifier for short-lived access tokens."""
 
-    def __init__(self, secret: str, physician_ids: set[str], clock: Callable[[], float] | None = None):
+    def __init__(
+        self,
+        secret: str,
+        physician_ids: set[str],
+        clock: Callable[[], float] | None = None,
+    ):
         self._secret = secret.encode("utf-8")
         self._physicians = set(physician_ids)
         self._now = clock or time.time
         self._grants: dict[str, AccessGrant] = {}
         self._lock = threading.Lock()
 
-    def issue_otp(self, subject_key: str, physician_id: str, ttl_seconds: int) -> AccessGrant:
+    def issue_otp(
+        self, subject_key: str, physician_id: str, ttl_seconds: int
+    ) -> AccessGrant:
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive")
         issued = float(self._now())
         raw = secrets.token_hex(16)
-        token = hmac.new(self._secret, f"{subject_key}|{physician_id}|{raw}".encode(), hashlib.sha256).hexdigest()
-        grant = AccessGrant(token, subject_key, physician_id, issued, issued + ttl_seconds, "OTP")
+        token = hmac.new(
+            self._secret, f"{subject_key}|{physician_id}|{raw}".encode(), hashlib.sha256
+        ).hexdigest()
+        grant = AccessGrant(
+            token, subject_key, physician_id, issued, issued + ttl_seconds, "OTP"
+        )
         with self._lock:
             self._grants[token] = grant
         return grant
@@ -70,14 +81,22 @@ class AccessController:
             return False
         return self._now() < grant.expires_at
 
-    def glass_break(self, physician_id: str, subject_key: str, reason: str) -> AccessGrant:
+    def glass_break(
+        self, physician_id: str, subject_key: str, reason: str
+    ) -> AccessGrant:
         if physician_id not in self._physicians:
             raise PermissionError("physician id is not a master physician id")
         if not reason.strip():
             raise ValueError("reason is required")
         issued = float(self._now())
-        token = hmac.new(self._secret, f"glass|{physician_id}|{subject_key}|{issued}|{reason}".encode(), hashlib.sha256).hexdigest()
-        grant = AccessGrant(token, subject_key, physician_id, issued, issued + 3600, "GLASS_BREAK")
+        token = hmac.new(
+            self._secret,
+            f"glass|{physician_id}|{subject_key}|{issued}|{reason}".encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        grant = AccessGrant(
+            token, subject_key, physician_id, issued, issued + 3600, "GLASS_BREAK"
+        )
         with self._lock:
             self._grants[token] = grant
         return grant
@@ -92,8 +111,8 @@ def _stored_utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def _iso_time(value: datetime | None) -> str | None:
@@ -105,7 +124,9 @@ def _iso_time(value: datetime | None) -> str | None:
 class GovernanceAccessService:
     """Persist consent transitions and evaluate requests within audit transactions."""
 
-    def __init__(self, audit_secret: str, approved_level: DisclosureLevel = DisclosureLevel.M1):
+    def __init__(
+        self, audit_secret: str, approved_level: DisclosureLevel = DisclosureLevel.M1
+    ):
         self._audit_secret = audit_secret.encode("utf-8")
         self._approved_level = approved_level
 
@@ -117,8 +138,8 @@ class GovernanceAccessService:
 
     def record_otp_issued(self, session: Session, grant: AccessGrant) -> None:
         """Append a minimized audit event for an issued OTP grant."""
-        now = datetime.now(timezone.utc)
-        event_time = datetime.fromtimestamp(grant.issued_at, timezone.utc)
+        now = datetime.now(UTC)
+        event_time = datetime.fromtimestamp(grant.issued_at, UTC)
         append_audit_record(
             session,
             self._audit_event(
@@ -141,7 +162,7 @@ class GovernanceAccessService:
         action: ConsentAction,
     ) -> datetime:
         """Persist a consent transition and its audit record in one transaction."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         session.add(
             ConsentEventRecord(
                 subject_key=subject_key,
@@ -150,7 +171,9 @@ class GovernanceAccessService:
                 effective_at=now,
             )
         )
-        reason_code = "CONSENT_GRANT" if action is ConsentAction.GRANT else "CONSENT_REVOKE"
+        reason_code = (
+            "CONSENT_GRANT" if action is ConsentAction.GRANT else "CONSENT_REVOKE"
+        )
         append_audit_record(
             session,
             self._audit_event(
@@ -170,8 +193,8 @@ class GovernanceAccessService:
         self, session: Session, grant: AccessGrant
     ) -> BreakGlassSession:
         """Persist a break-glass session and its minimized audit event."""
-        opened_at = datetime.fromtimestamp(grant.issued_at, timezone.utc)
-        expires_at = datetime.fromtimestamp(grant.expires_at, timezone.utc)
+        opened_at = datetime.fromtimestamp(grant.issued_at, UTC)
+        expires_at = datetime.fromtimestamp(grant.expires_at, UTC)
         token_hash = hashlib.sha256(grant.token.encode("utf-8")).hexdigest()
         stored = BreakGlassSession(
             token_hash=token_hash,
@@ -187,7 +210,7 @@ class GovernanceAccessService:
                 grant.subject_key,
                 AccessPurpose.CARE,
                 opened_at,
-                datetime.now(timezone.utc),
+                datetime.now(UTC),
                 AccessMode.GLASS_BREAK,
                 "allow",
                 "CARE_BREAK_GLASS",
@@ -200,9 +223,11 @@ class GovernanceAccessService:
         """Record post-event confirmation; repeating a completed confirmation is safe."""
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         stored = session.execute(
-            select(BreakGlassSession).where(BreakGlassSession.token_hash == token_hash)
+            select(BreakGlassSession)
+            .where(BreakGlassSession.token_hash == token_hash)
+            .with_for_update()
         ).scalar_one_or_none()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if stored is None:
             raise LookupError("break-glass session not found")
         existing = _stored_utc(stored.confirmed_at)
@@ -236,7 +261,7 @@ class GovernanceAccessService:
         break_glass_token: str | None = None,
     ) -> tuple[GovernanceDecision, GovernanceMetadataContract | None]:
         """Evaluate a request, project allowed metadata, and audit the outcome."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         matching_session: BreakGlassSession | None = None
         invalid_context = False
         if break_glass_token:

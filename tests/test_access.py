@@ -1,19 +1,23 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.dialects import postgresql
 
 from api.routes.access import audit_log
 from core import database
 from core.database import session_scope
 from main import app
 from models.schema import BreakGlassSession, ConsentEventRecord
-from services.access_control import AccessController
+from services.access_control import AccessController, GovernanceAccessService
 
 
 def test_otp_expires_and_rejects_the_wrong_subject():
     clock = {"now": 1_700_000_000.0}
-    controller = AccessController("test-secret", {"PHY-0001"}, clock=lambda: clock["now"])
+    controller = AccessController(
+        "test-secret", {"PHY-0001"}, clock=lambda: clock["now"]
+    )
     grant = controller.issue_otp("subj-1", "PHY-0001", ttl_seconds=60)
     assert controller.validate_otp(grant.token, "subj-1")
     assert controller.validate_otp(grant.token, "subj-2") is False
@@ -102,10 +106,12 @@ def test_consent_revocation_denies_without_metadata_or_m0_shell():
     assert response.json() == {"verdict": "deny", "reason_code": "CONSENT_REVOKED"}
 
 
-def test_break_glass_confirmation_persists_and_research_stays_locked_until_consent(sqlite_url):
+def test_break_glass_confirmation_persists_and_research_stays_locked_until_consent(
+    sqlite_url,
+):
     client = TestClient(app)
     subject_key = "syn-aabbccddeeff0011"
-    event_time = datetime.now(timezone.utc).isoformat()
+    event_time = datetime.now(UTC).isoformat()
     opened = client.post(
         "/api/v1/access/glass-break",
         json={
@@ -134,9 +140,7 @@ def test_break_glass_confirmation_persists_and_research_stays_locked_until_conse
         "reason_code": "POST_EVENT_CONFIRMATION_LOCKED",
     }
 
-    confirmed = client.post(
-        "/api/v1/access/glass-break/confirm", json={"token": token}
-    )
+    confirmed = client.post("/api/v1/access/glass-break/confirm", json={"token": token})
     assert confirmed.status_code == 200
     database.configure_engine(sqlite_url)
     with session_scope() as session:
@@ -180,6 +184,44 @@ def test_break_glass_confirmation_persists_and_research_stays_locked_until_conse
         "disclosure_level": "M1",
         "metadata": {"authorized_queue": "triage-east"},
     }
+
+
+def test_repeated_break_glass_confirmation_is_idempotent_and_audited_once():
+    client = TestClient(app)
+    opened = client.post(
+        "/api/v1/access/glass-break",
+        json={
+            "subject_key": "syn-1234567890abcdef",
+            "physician_id": "PHY-0001",
+            "reason": "urgent clinical review",
+        },
+    )
+    assert opened.status_code == 200
+    token = opened.json()["token"]
+
+    first = client.post("/api/v1/access/glass-break/confirm", json={"token": token})
+    assert first.status_code == 200
+    audit_after_first = audit_log()
+
+    second = client.post("/api/v1/access/glass-break/confirm", json={"token": token})
+    assert second.status_code == 200
+    assert second.json() == first.json()
+    assert audit_log() == audit_after_first
+
+
+def test_break_glass_confirmation_select_compiles_to_postgresql_row_lock():
+    confirmed_at = datetime.now(UTC)
+    session = Mock()
+    session.execute.return_value.scalar_one_or_none.return_value = Mock(
+        confirmed_at=confirmed_at
+    )
+
+    assert (
+        GovernanceAccessService("test-secret").confirm_break_glass(session, "token")
+        == confirmed_at
+    )
+    statement = session.execute.call_args.args[0]
+    assert "FOR UPDATE" in str(statement.compile(dialect=postgresql.dialect()))
 
 
 def test_invalid_metadata_is_denied_without_returning_values():
