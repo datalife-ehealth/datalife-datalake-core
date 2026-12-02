@@ -1,8 +1,7 @@
 """Shared test fixtures.
 
 Point the process at a temporary file-backed SQLite database for the whole session
-(no PostgreSQL needed) and give every test a clean ``documents`` table so persistence
-does not leak across tests.
+(no PostgreSQL needed) and clear durable state between tests.
 """
 
 from __future__ import annotations
@@ -11,6 +10,8 @@ import pytest
 
 from core import database
 from core.database import session_scope
+from core.migrations import migrate_schema
+from models.schema import BreakGlassSession, ConsentEventRecord, MerkleBlock
 from services import documents as documents_service
 
 
@@ -27,8 +28,12 @@ def database_isolation(sqlite_url: str):
     its own database file, because the next test resets it here.
     """
     database.configure_engine(sqlite_url)
+    migrate_schema()
     database.create_all()
     with session_scope() as session:
         documents_service.delete_all(session)
+        session.query(ConsentEventRecord).delete()
+        session.query(BreakGlassSession).delete()
+        session.query(MerkleBlock).delete()
     yield
     database.configure_engine(sqlite_url)

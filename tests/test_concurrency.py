@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-import api.routes.access as access_module
+import services.audit as audit_service
 from api.routes.access import audit_log, reset_access_store
 from main import app
 from services.crypto import verify_chain
@@ -58,14 +58,18 @@ def test_concurrent_otp_requests():
     # 2. Assert no duplicate tokens
     tokens = [res["json"]["token"] for res in results]
     assert len(tokens) == num_workers
-    assert len(set(tokens)) == num_workers, f"Duplicate tokens detected! {len(set(tokens))} unique out of {num_workers}"
+    assert len(set(tokens)) == num_workers, (
+        f"Duplicate tokens detected! {len(set(tokens))} unique out of {num_workers}"
+    )
 
     # 3. Assert contiguous unique heights and correct chain linkage
     audit_blocks = audit_log()
     assert len(audit_blocks) == num_workers
 
     heights = [b.get("height") for b in audit_blocks]
-    assert heights == list(range(num_workers)), f"Corrupted/duplicate block heights: {heights}"
+    assert heights == list(range(num_workers)), (
+        f"Corrupted/duplicate block heights: {heights}"
+    )
 
     previous = "0" * 64
     for i, block in enumerate(audit_blocks):
@@ -82,24 +86,23 @@ def test_concurrent_otp_requests():
 
 
 def test_concurrent_interleaved_audit_appends(monkeypatch):
-    """Ensure that under forced thread interleaving, unlocked code fails and locked code passes.
+    """Ensure forced thread interleaving preserves ordered audit block appends.
 
-    Monkeypatches access_module.seal with a small sleep to hold threads inside the race window
-    between reading the previous block/height and appending the sealed block to the audit log.
-    Calls the real, unmodified _append() through the API without touching any internal locks.
+    Delay sealing while requests contend for the shared audit transaction. The regular
+    request path still owns lock acquisition, database reads, and block persistence.
     """
     reset_access_store()
     client = TestClient(app)
     num_workers = 10
     barrier = threading.Barrier(num_workers)
 
-    orig_seal = access_module.seal
+    orig_seal = audit_service.seal
 
     def delayed_seal(*args: Any, **kwargs: Any) -> dict[str, Any]:
         time.sleep(0.005)
         return orig_seal(*args, **kwargs)
 
-    monkeypatch.setattr(access_module, "seal", delayed_seal)
+    monkeypatch.setattr(audit_service, "seal", delayed_seal)
 
     def worker(worker_id: int) -> dict[str, Any]:
         barrier.wait()
@@ -130,7 +133,9 @@ def test_concurrent_interleaved_audit_appends(monkeypatch):
     audit_blocks = audit_log()
     assert len(audit_blocks) == num_workers
     heights = [b.get("height") for b in audit_blocks]
-    assert heights == list(range(num_workers)), f"Duplicate/corrupted block heights: {heights}"
+    assert heights == list(range(num_workers)), (
+        f"Duplicate/corrupted block heights: {heights}"
+    )
 
     # 4. Assert each previous_hash equals the prior block's block_hash
     previous = "0" * 64
@@ -142,3 +147,41 @@ def test_concurrent_interleaved_audit_appends(monkeypatch):
 
     # 5. Assert verify_chain on the log is True
     assert verify_chain(audit_blocks) is True
+
+
+def test_concurrent_break_glass_confirmations_record_one_event():
+    client = TestClient(app)
+    opened = client.post(
+        "/api/v1/access/glass-break",
+        json={
+            "subject_key": "syn-1234567890abcdef",
+            "physician_id": "PHY-0001",
+            "reason": "urgent clinical review",
+        },
+    )
+    assert opened.status_code == 200
+    token = opened.json()["token"]
+
+    num_workers = 10
+    barrier = threading.Barrier(num_workers)
+
+    def worker() -> dict[str, Any]:
+        barrier.wait()
+        response = client.post(
+            "/api/v1/access/glass-break/confirm", json={"token": token}
+        )
+        return {"status_code": response.status_code, "json": response.json()}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
+        results = list(executor.map(lambda _: worker(), range(num_workers)))
+
+    assert {result["status_code"] for result in results} == {200}
+    confirmed_at = {result["json"]["confirmed_at"] for result in results}
+    assert len(confirmed_at) == 1
+    confirmation_events = [
+        record
+        for block in audit_log()
+        for record in block["records"]
+        if record["reason_code"] == "CARE_CONFIRMATION"
+    ]
+    assert len(confirmation_events) == 1
