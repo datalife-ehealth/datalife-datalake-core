@@ -119,6 +119,7 @@ def test_audit_records_are_minimized_and_do_not_reflect_identifiers():
         "purpose",
         "event_time",
         "query_time",
+        "occurred_at",
         "access_mode",
         "verdict",
         "reason_code",
