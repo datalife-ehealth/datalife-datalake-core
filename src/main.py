@@ -1,5 +1,6 @@
 """FastAPI entrypoint for the DataLife data lake core."""
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -8,14 +9,25 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from api.routes import access, audit, ingestion
-from core.database import create_all
+from core.database import create_all, session_scope
 from core.migrations import migrate_schema
+from services.audit import AuditChainError, verify_persisted_chain
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     migrate_schema()
     create_all()
+    # Refuse to serve traffic on top of a damaged ledger.
+    try:
+        with session_scope() as session:
+            height = verify_persisted_chain(session)
+    except AuditChainError as exc:
+        logger.error("startup aborted: %s", exc)
+        raise
+    logger.info("audit chain verified: height=%d", height)
     yield
 
 
@@ -51,6 +63,14 @@ async def validation_exception_handler(_request: Request, exc: RequestValidation
         for error in exc.errors()
     ]
     return JSONResponse(status_code=422, content={"detail": detail})
+
+
+@app.exception_handler(AuditChainError)
+async def audit_chain_exception_handler(_request: Request, exc: AuditChainError) -> JSONResponse:
+    logger.error("request refused: %s", exc)
+    return JSONResponse(
+        status_code=503, content={"detail": "audit ledger failed integrity verification"}
+    )
 
 
 app.include_router(ingestion.router)

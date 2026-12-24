@@ -160,6 +160,30 @@ curl http://127.0.0.1:8000/api/v1/audit/verify
 ```
 
 `ok` is true when every block height, previous hash, Merkle root, and block hash still match the stored records.
+On failure the response also carries `reason` (`height_gap`, `broken_link`, `malformed_body`, or `hash_mismatch`)
+and `failed_at_height`. Neither the response nor the logs include stored record contents.
+
+### Ledger durability and recovery
+
+Blocks are stored in the `merkle_blocks` table and survive restarts. The service fails closed:
+
+* At startup the whole chain is verified, and the application refuses to start if any block is invalid.
+* Before each append the newest block and its link to the previous one are checked. If that check fails,
+  the request is rejected with HTTP 503 and its database changes are rolled back. This includes OTP issue,
+  consent changes, glass-break, and governed access evaluation.
+* Damage to an older block while the process is running is reported by the verify endpoint and at the next
+  startup, not by appends.
+
+Nothing is repaired automatically. Recovery means restoring the database from a trusted backup.
+
+Limitations:
+
+* The hashes are unkeyed and no chain head is anchored outside the database. Removing the newest blocks,
+  clearing the table, or rewriting the chain consistently is not detected.
+* `create_all` is a development bootstrap, and the versioned migrations are additive only. `merkle_blocks`
+  has no migration of its own, and existing tables are never altered.
+* Startup verification reads every block, so startup time grows with the length of the chain.
+* Key rotation, retention deletion, multi-node consensus, and external object storage are not provided.
 
 ## Tests and Benchmarks
 

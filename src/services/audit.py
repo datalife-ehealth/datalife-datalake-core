@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from core.database import session_scope
@@ -53,6 +53,53 @@ _REASON_CODES = frozenset(
     }
 )
 _SUBJECT_REF = re.compile(r"^[0-9a-f]{64}$")
+_GENESIS_HASH = "0" * 64
+
+
+class AuditChainError(Exception):
+    """The persisted chain failed verification.
+
+    Carries only a fixed reason and a chain position, never stored contents.
+    """
+
+    def __init__(self, reason: str, at_height: int) -> None:
+        super().__init__(f"audit chain verification failed: {reason} at height {at_height}")
+        self.reason = reason
+        self.at_height = at_height
+
+
+def _check_block(row: MerkleBlock, height: int, previous_hash: str) -> None:
+    """Raise ``AuditChainError`` unless ``row`` is the intact block at ``height``."""
+    if row.height != height:
+        raise AuditChainError("height_gap", height)
+    if row.previous_hash != previous_hash:
+        raise AuditChainError("broken_link", height)
+    try:
+        records = json.loads(row.body)
+        if not isinstance(records, list):
+            raise AuditChainError("malformed_body", height)
+        expected = seal(records, previous_hash, height)
+    except (TypeError, ValueError, RecursionError):
+        # ``from None``: parser errors can quote the stored body.
+        raise AuditChainError("malformed_body", height) from None
+    if (row.merkle_root, row.block_hash) != (expected["merkle_root"], expected["block_hash"]):
+        raise AuditChainError("hash_mismatch", height)
+
+
+def verify_persisted_chain(session: Session) -> int:
+    """Verify every persisted block and return the chain height (block count)."""
+    height = 0
+    previous_hash = _GENESIS_HASH
+    for row in session.execute(select(MerkleBlock).order_by(MerkleBlock.height)).scalars():
+        _check_block(row, height, previous_hash)
+        height += 1
+        previous_hash = row.block_hash
+    return height
+
+
+def chain_height(session: Session) -> int:
+    """Return the number of persisted blocks without reading their contents."""
+    return session.execute(select(func.count()).select_from(MerkleBlock)).scalar_one()
 
 
 @contextmanager
@@ -87,14 +134,23 @@ def append_audit_record(session: Session, event: dict[str, Any]) -> dict[str, An
                 "WHERE version = 1 FOR UPDATE"
             )
         ).scalar_one()
-    latest = session.execute(
+    tail = session.execute(
         select(MerkleBlock)
         .order_by(MerkleBlock.height.desc())
-        .limit(1)
+        .limit(2)
         .with_for_update()
-    ).scalar_one_or_none()
-    height = latest.height + 1 if latest is not None else 0
-    previous_hash = latest.block_hash if latest is not None else "0" * 64
+    ).scalars().all()
+    height = 0
+    previous_hash = _GENESIS_HASH
+    if tail:
+        # Never extend a damaged tip. Only the tip and its link are checked here;
+        # the whole chain is verified at startup and by the verify endpoint.
+        latest = tail[0]
+        parent_hash = tail[1].block_hash if len(tail) > 1 else _GENESIS_HASH
+        parent_height = tail[1].height if len(tail) > 1 else -1
+        _check_block(latest, parent_height + 1, parent_hash)
+        height = latest.height + 1
+        previous_hash = latest.block_hash
     block = seal([event], previous_hash, height)
     session.add(
         MerkleBlock(
